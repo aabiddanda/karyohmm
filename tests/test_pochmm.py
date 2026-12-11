@@ -366,6 +366,118 @@ def test_infer_missing_af_no_anchors_fallback():
     assert np.allclose(freqs, expected)
 
 
+def mosaics(founders, pos, n, rng, rec=2e-7):
+    """Copy n haplotypes from the founders, switching founder at rate rec per bp."""
+    switch = rng.random((n, pos.size)) < 1 - np.exp(-rec * np.diff(pos, prepend=pos[0]))
+    seg = np.cumsum(switch, axis=1)
+    pick = rng.integers(founders.shape[0], size=(n, seg.max() + 1))
+    return founders[np.take_along_axis(pick, seg, axis=1), np.arange(pos.size)]
+
+
+def test_infer_missing_af_interpolation():
+    """Anchor, interpolated and extrapolated frequencies match a hand-worked panel.
+
+    Sites 0 and 2 are anchors: the mother is homozygous but the BAF shows the
+    father carries the other allele. Individuals 0 and 2 carry the alt at site 0;
+    individuals 1 and 2 carry the ref at site 2.
+    """
+    panel = np.array(
+        [
+            [1, 1, 1, 1],
+            [0, 0, 1, 1],
+            [0, 1, 0, 0],
+            [0, 1, 0, 0],
+            [1, 0, 0, 1],
+            [1, 0, 1, 0],
+            [0, 0, 1, 0],
+            [0, 0, 1, 0],
+        ]
+    )
+    geno = np.array([0, 1, 2, 1], dtype=np.int32)
+    bafs = np.full(4, 0.5)
+    pos = np.array([0.0, 100.0, 400.0, 500.0])
+    freqs = PocHMM().infer_missing_af(bafs, geno, panel, pos)
+    # Site 1 lies a quarter of the way between the anchors, so it is weighted
+    # 0.75 * 0.25 (tagged at site 0) + 0.25 * 0.5 (tagged at site 2).
+    assert np.allclose(freqs, [0.75, 0.3125, 0.25, 0.25])
+
+
+def test_infer_missing_af_tracks_father():
+    """With a panel and parents drawn from shared founders, the inferred frequencies
+    sit closer to the father's genotype than the panel mean does."""
+    hmm = PocHMM()
+    err_inferred, err_mean = [], []
+    for seed in range(1, 6):
+        rng = np.random.default_rng(seed)
+        _, _, afs = pgt_sim.draw_parental_genotypes(m=1000, seed=seed)
+        pos = np.sort(rng.uniform(0, 1e7, 1000))
+        founders = rng.binomial(1, afs, size=(20, 1000))
+        panel = mosaics(founders, pos, 200, rng)
+        mom, dad = mosaics(founders, pos, 2, rng), mosaics(founders, pos, 2, rng)
+        _, _, mat_hap1, pat_hap1, _ = pgt_sim.sim_haplotype_paths(
+            mom, dad, pos, ploidy=2, rec_rate=1e-8, seed=seed
+        )
+        _, baf = pgt_sim.sim_b_allele_freq(
+            mat_hap1, pat_hap1, ploidy=2, std_dev=0.1, mix_prop=0.7, seed=seed
+        )
+        freqs = hmm.infer_missing_af(baf, mom.sum(axis=0), panel, pos)
+        dad_af = dad.mean(axis=0)
+        err_inferred.append(np.abs(freqs - dad_af).mean())
+        err_mean.append(np.abs(panel.mean(axis=0) - dad_af).mean())
+    assert np.mean(err_inferred) < np.mean(err_mean)
+
+
+# Simulated at the HMM's recombination rate (the simulator default is far higher).
+data_matched = pgt_sim.full_ploidy_sim(
+    m=1000, mix_prop=0.7, std_dev=0.1, length=1e7, rec_rate=1e-8, seed=42
+)
+
+
+def test_est_sigma_pi0():
+    """The forward-likelihood fit recovers the simulated pi0 and sigma."""
+    data = data_matched
+    pi0, sigma = PocHMM().est_sigma_pi0(
+        data["baf"],
+        data["lrr"],
+        data["sigmas"],
+        data["pos"],
+        data["mat_haps"],
+        freqs=data["af"],
+    )
+    assert abs(pi0 - 0.7) < 0.05
+    assert abs(sigma - 0.1) < 0.03
+
+
+@pytest.mark.parametrize("maternal", [True, False])
+def test_genotype_parent_beats_prior(maternal):
+    """Imputed genotypes of the unobserved parent beat the HWE prior, in either direction."""
+    data = data_matched
+    obs, other = (
+        (data["mat_haps"], data["pat_haps"])
+        if maternal
+        else (data["pat_haps"], data["mat_haps"])
+    )
+    kwargs = {"freqs": data["af"], "maternal": maternal, "pi0": 0.7, "std_dev": 0.1}
+    hmm = PocHMM()
+    gammas, _, _ = hmm.forward_backward(
+        bafs=data["baf"],
+        lrrs=data["lrr"],
+        sigmas=data["sigmas"],
+        pos=data["pos"],
+        haps=obs,
+        **kwargs,
+    )
+    geno_dosage = hmm.genotype_parent(
+        data["baf"], data["lrr"], data["sigmas"], obs, gammas, **kwargs
+    )
+    f = data["af"]
+    prior = np.vstack([(1 - f) ** 2, 2 * f * (1 - f), f**2])
+    truth = other.sum(axis=0)
+    acc_post = np.mean(geno_dosage.argmax(axis=0) == truth)
+    acc_prior = np.mean(prior.argmax(axis=0) == truth)
+    assert acc_post > acc_prior + 0.05
+
+
 def test_genotype_parent():
     """genotype_parent returns a (3, m) log-posterior matrix that sums to 1 per site."""
     baf = data_disomy["baf"]
@@ -588,6 +700,14 @@ def test_est_delta_at_true_fraction():
     delta, loglik = PocHMM().est_delta(mcc=0.1, delta=0.0, **data)
     assert abs(delta + 0.15) < 0.03
     assert np.isclose(loglik, PocHMM().genome_loglik(mcc=0.1, delta=delta, **data))
+
+
+def test_est_delta_without_lrr():
+    """Without observed LRR, est_delta warns and leaves the offset at its start."""
+    data = sim_genome(0.1, genome_plan[:2], use_lrr=False)
+    with pytest.warns(UserWarning, match="No observed LRR"):
+        delta, _ = PocHMM().est_delta(mcc=0.1, delta=0.05, **data)
+    assert delta == 0.05
 
 
 def test_call_genome_without_known_contamination():
